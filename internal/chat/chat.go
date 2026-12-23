@@ -194,7 +194,7 @@ func (c *Config) Listen(ctx context.Context, ln net.Listener) error {
 	defer stop()
 
 	var logMu sync.Mutex
-	var lastLog time.Time
+	var lastLog, lastOld time.Time
 	failed := make(chan string, 1)
 	go func() {
 		for {
@@ -219,10 +219,19 @@ func (c *Config) Listen(ctx context.Context, ln net.Listener) error {
 					nc.Close()
 					logMu.Lock()
 					defer logMu.Unlock()
-					if err != nil && time.Since(lastLog) > 5*time.Second {
-						lastLog = time.Now()
+					if err == nil {
+						return
+					}
+					// An old version is worth its own message, with its own
+					// limit so that junk cannot hide it.
+					last, why := &lastLog, "failed the handshake"
+					if errors.Is(err, wire.ErrOldPeer) {
+						last, why = &lastOld, "was refused. "+wire.ErrOldPeer.Error()
+					}
+					if time.Since(*last) > 5*time.Second {
+						*last = time.Now()
 						select {
-						case failed <- nc.RemoteAddr().String():
+						case failed <- fmt.Sprintf("a connection from %s %s", nc.RemoteAddr(), why):
 						default:
 						}
 					}
@@ -249,8 +258,8 @@ func (c *Config) Listen(ctx context.Context, ln net.Listener) error {
 					s.close()
 					return
 				}
-			case from := <-failed:
-				c.say("a connection from %s failed the handshake; still listening", from)
+			case what := <-failed:
+				c.say("%s; still listening", what)
 			case <-stopped:
 				return
 			}

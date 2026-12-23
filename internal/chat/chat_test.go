@@ -253,6 +253,20 @@ func TestStrangersDoNotStopTheListener(t *testing.T) {
 	}
 }
 
+func TestListenerNamesAnOldVersion(t *testing.T) {
+	a := newPerson(t, "bob")
+	addr := a.listen(context.Background())
+	j, _ := net.Dial("tcp", addr)
+	j.Write([]byte("junk"))
+	j.Close()
+	a.sees("failed the handshake")
+	old, _ := net.Dial("tcp", addr)
+	defer old.Close()
+	old.Write(append([]byte{0, 32}, make([]byte, 32)...))
+	a.sees("update needed")
+	a.running()
+}
+
 // Before anyone is verified a stranger can ask first; refusing them must lead
 // to the real person, and a late "yes" must not accept the wrong one.
 func TestTwoAtOnceUnverified(t *testing.T) {

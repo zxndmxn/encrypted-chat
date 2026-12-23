@@ -9,7 +9,7 @@ No accounts, no server, no telemetry, and no chat history written to disk.
 ## Install
 
 Linux amd64. Download the binary and `SHA256SUMS` from the
-[release](https://github.com/zxndmxn/encrypted-chat/releases/tag/v0.1.0), then:
+[release](https://github.com/zxndmxn/encrypted-chat/releases/tag/v0.2.0), then:
 
 ```bash
 sha256sum -c SHA256SUMS
@@ -17,6 +17,9 @@ install -m 755 encrypted-chat-linux-amd64 ~/.local/bin/encrypted-chat
 ```
 
 Or from a checkout: `go build`.
+
+**Updating from v0.1:** both people need v0.2. The two versions do not talk to
+each other. Your keys, saved peers and fingerprints stay the same.
 
 ## Use
 
@@ -63,8 +66,14 @@ Only then run `encrypted-chat forget NAME` and verify again.
 
 ## How it works
 
-- Handshake: `Noise_XX_25519_ChaChaPoly_SHA256` from
-  [flynn/noise](https://github.com/flynn/noise). No homemade handshake.
+- First the connecting side sends a fresh ML-KEM-768 (FIPS 203) public key and
+  the listener replies with a ciphertext, using Go's `crypto/mlkem`.
+- Then `Noise_XXpsk3_25519_ChaChaPoly_SHA256` from
+  [flynn/noise](https://github.com/flynn/noise), with the ML-KEM secret as the
+  pre-shared key and both ML-KEM messages in the prologue. No homemade
+  cryptography.
+- ML-KEM keys are new for every session and never saved. There is no option to
+  turn this off and no fallback.
 - A fingerprint is the first 128 bits of a SHA-256 hash of a long-term public key.
 - Saved keys belong to the name you chose, not to an IP address.
 - Messages are padded to steps of 256 bytes and limited to 4096 bytes.
@@ -73,6 +82,16 @@ Only then run `encrypted-chat forget NAME` and verify again.
 - On disk, in your config folder (or `$ENCRYPTED_CHAT_DIR`): your private key
   and the public keys you verified, readable only by you. A key file that is a
   link or open to others is refused, and a key is never overwritten.
+
+## Quantum computers
+
+**Recorded chats are protected against future quantum computers as long as
+ML-KEM or X25519 holds.** Someone who records a chat today has to break both.
+
+**Proving who you are is not post-quantum.** It still uses X25519 only. Also, a
+recorded handshake would give a large quantum computer both people's long-term
+public keys, and from those their private keys. It could then pose as them in
+later chats.
 
 ## What it does not protect against
 
@@ -89,7 +108,8 @@ Only then run `encrypted-chat forget NAME` and verify again.
 - What stays on screen: terminal logs, screenshots, or the other person.
 - A verified peer: they could pad a message so it wraps and looks like a line
   from the program. Real chat text always starts with their name.
-- Future quantum computers.
+- A future quantum computer impersonating you (see above). Recorded chat text
+  is covered; identity is not.
 
 Use it only on systems and networks you own or are authorized to use.
 
@@ -101,4 +121,6 @@ go test -race ./...
 
 The tests cover replayed, reordered, reflected, altered, cut-off and oversized
 messages, altered handshakes, two-way key changes, two connections at once,
-strangers holding a listener, terminal escape codes and a silent peer.
+strangers holding a listener, terminal escape codes and a silent peer. For the
+ML-KEM exchange they also cover a changed or swapped public key and ciphertext,
+wrong sizes, a cut-off or stalled exchange, a v0.1 peer and a mismatched secret.

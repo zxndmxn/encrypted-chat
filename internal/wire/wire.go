@@ -1,8 +1,12 @@
-// Package wire is the network protocol: a Noise XX handshake done by
-// github.com/flynn/noise, then length-prefixed encrypted frames.
+// Package wire is the network protocol: an ML-KEM-768 exchange, then a Noise
+// XXpsk3 handshake done by github.com/flynn/noise with the ML-KEM secret as the
+// pre-shared key, then length-prefixed encrypted frames. A recorded session is
+// safe unless both X25519 and ML-KEM-768 are broken. Who the peer is rests on
+// X25519 alone.
 package wire
 
 import (
+	"crypto/mlkem"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,6 +16,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/flynn/noise"
@@ -26,7 +31,7 @@ const (
 )
 
 const (
-	prologue = "encrypted-chat/1"
+	version = "encrypted-chat/2"
 	// MaxText is the longest chat message, in bytes.
 	MaxText  = 4096
 	padBlock = 256
@@ -35,9 +40,19 @@ const (
 	maxPlain = (header + MaxText + padBlock - 1) / padBlock * padBlock
 	// MaxFrame is the largest frame accepted from the network.
 	MaxFrame = maxPlain + tagLen
-	// Exact sizes of the three XX messages with empty payloads.
-	hs1, hs2, hs3 = 32, 96, 64
+	// Exact sizes on the wire, in order. First the two ML-KEM messages.
+	kemKey  = mlkem.EncapsulationKeySize768 // 1184
+	kemText = mlkem.CiphertextSize768       // 1088
+	// Then XXpsk3 with empty payloads. In a PSK handshake the first "e" also
+	// sets a key, so message 1 carries a tag and is 48 bytes, not 32.
+	hs1, hs2, hs3 = 48, 96, 64
+	// The first frame a v0.1 connecting side sends.
+	oldHello = 32
 )
+
+// ErrOldPeer means the other side speaks the v0.1 protocol. There is no
+// fallback: it has to be updated.
+var ErrOldPeer = errors.New("update needed: the other side runs encrypted-chat v0.1, which this version will not talk to")
 
 var suite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
 
@@ -68,6 +83,10 @@ func writeFrame(c net.Conn, body []byte) error {
 	return err
 }
 
+type sizeError int
+
+func (n sizeError) Error() string { return fmt.Sprintf("bad frame size %d", int(n)) }
+
 // readFrame checks the announced length before reading or allocating the body.
 func readFrame(c net.Conn, min, max int) ([]byte, error) {
 	var l [2]byte
@@ -76,7 +95,7 @@ func readFrame(c net.Conn, min, max int) ([]byte, error) {
 	}
 	n := int(binary.BigEndian.Uint16(l[:]))
 	if n < min || n > max {
-		return nil, fmt.Errorf("bad frame size %d", n)
+		return nil, sizeError(n)
 	}
 	b := make([]byte, n)
 	if _, err := io.ReadFull(c, b); err != nil {
@@ -88,19 +107,82 @@ func readFrame(c net.Conn, min, max int) ([]byte, error) {
 	return b, nil
 }
 
-// Handshake runs Noise XX over c. The whole exchange must finish within limit.
-// On success PeerKey is a key the other side has proved it holds; whether that
+// kemInitiator sends a fresh public key and recovers the secret from the reply.
+// The private key exists only for this call.
+func kemInitiator(c net.Conn) (secret, key, text []byte, err error) {
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	key = dk.EncapsulationKey().Bytes()
+	if err = writeFrame(c, key); err == nil {
+		text, err = readFrame(c, kemText, kemText)
+	}
+	// A v0.1 listener sees a first frame of the wrong size and hangs up.
+	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		err = fmt.Errorf("the other side closed during setup; if they run encrypted-chat v0.1, update needed: %w", err)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	secret, err = dk.Decapsulate(text)
+	return secret, key, text, err
+}
+
+// kemResponder reads the public key and replies with a new secret's ciphertext.
+func kemResponder(c net.Conn) (secret, key, text []byte, err error) {
+	key, err = readFrame(c, kemKey, kemKey)
+	if n := sizeError(0); errors.As(err, &n) && n == oldHello {
+		err = ErrOldPeer
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ek, err := mlkem.NewEncapsulationKey768(key)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	secret, text = ek.Encapsulate()
+	return secret, key, text, writeFrame(c, text)
+}
+
+// Handshake runs the ML-KEM exchange and then Noise XXpsk3 over c. The whole
+// of it must finish within limit. On success PeerKey is a key the other side has proved it holds; whether that
 // is the right person is for the caller to decide.
 func Handshake(c net.Conn, priv, pub []byte, initiator bool, limit time.Duration) (*Conn, error) {
 	if err := c.SetDeadline(time.Now().Add(limit)); err != nil {
 		return nil, err
 	}
+	kem := kemResponder
+	if initiator {
+		kem = kemInitiator
+	}
+	secret, key, text, err := kem(c)
+	if err != nil {
+		return nil, fmt.Errorf("handshake: %w", err)
+	}
+	// Binding both ML-KEM messages means a change to either fails the handshake.
+	prologue := append(append([]byte(version), key...), text...)
+	s, err := noiseHandshake(c, priv, pub, initiator, prologue, secret)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	s.writeTimeout = limit
+	return s, nil
+}
+
+func noiseHandshake(c net.Conn, priv, pub []byte, initiator bool, prologue, psk []byte) (*Conn, error) {
 	hs, err := noise.NewHandshakeState(noise.Config{
-		CipherSuite:   suite,
-		Pattern:       noise.HandshakeXX,
-		Initiator:     initiator,
-		Prologue:      []byte(prologue),
-		StaticKeypair: noise.DHKey{Private: priv, Public: pub},
+		CipherSuite:           suite,
+		Pattern:               noise.HandshakeXX,
+		Initiator:             initiator,
+		Prologue:              prologue,
+		PresharedKey:          psk,
+		PresharedKeyPlacement: 3,
+		StaticKeypair:         noise.DHKey{Private: priv, Public: pub},
 	})
 	if err != nil {
 		return nil, err
@@ -137,10 +219,7 @@ func Handshake(c net.Conn, priv, pub []byte, initiator bool, limit time.Duration
 	if cs1 == nil || cs2 == nil {
 		return nil, errors.New("handshake did not finish")
 	}
-	if err := c.SetDeadline(time.Time{}); err != nil {
-		return nil, err
-	}
-	s := &Conn{c: c, PeerKey: append([]byte(nil), hs.PeerStatic()...), send: cs1, recv: cs2, writeTimeout: limit}
+	s := &Conn{c: c, PeerKey: append([]byte(nil), hs.PeerStatic()...), send: cs1, recv: cs2}
 	if !initiator {
 		s.send, s.recv = cs2, cs1
 	}
