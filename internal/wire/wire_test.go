@@ -194,7 +194,7 @@ func TestBadHandshakes(t *testing.T) {
 		"nothing": nil,
 		"http":    []byte("GET / HTTP/1.1\r\n\r\n"),
 		"huge":    {0xff, 0xff},
-		"cut":     {4, 160, 1, 2, 3},
+		"cut":     {4, 161, 1, 2, 3},
 	} {
 		a, b := tcpPair(t)
 		a.Write(send)

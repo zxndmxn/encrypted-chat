@@ -1,8 +1,8 @@
 // Package wire is the network protocol: an ML-KEM-768 exchange, then a Noise
-// XXpsk3 handshake done by github.com/flynn/noise with the ML-KEM secret as the
-// pre-shared key, then length-prefixed encrypted frames. A recorded session is
-// safe unless both X25519 and ML-KEM-768 are broken. Who the peer is rests on
-// X25519 alone.
+// XXpsk0 handshake done by github.com/flynn/noise with the ML-KEM secret as the
+// pre-shared key, then length-prefixed encrypted frames. In a recorded session
+// the text and both long-term public keys are safe unless both X25519 and
+// ML-KEM-768 are broken. Who the peer is rests on X25519 alone.
 package wire
 
 import (
@@ -31,7 +31,9 @@ const (
 )
 
 const (
-	version = "encrypted-chat/2"
+	version = "encrypted-chat/3"
+	// The first byte on the wire, so that other versions are told apart.
+	protocol = 3
 	// MaxText is the longest chat message, in bytes.
 	MaxText  = 4096
 	padBlock = 256
@@ -41,18 +43,19 @@ const (
 	// MaxFrame is the largest frame accepted from the network.
 	MaxFrame = maxPlain + tagLen
 	// Exact sizes on the wire, in order. First the two ML-KEM messages.
-	kemKey  = mlkem.EncapsulationKeySize768 // 1184
-	kemText = mlkem.CiphertextSize768       // 1088
-	// Then XXpsk3 with empty payloads. In a PSK handshake the first "e" also
+	kemKey   = mlkem.EncapsulationKeySize768 // 1184
+	kemHello = 1 + kemKey                    // 1185: version byte, then the key
+	kemText  = mlkem.CiphertextSize768       // 1088
+	// Then XXpsk0 with empty payloads. In a PSK handshake the first "e" also
 	// sets a key, so message 1 carries a tag and is 48 bytes, not 32.
 	hs1, hs2, hs3 = 48, 96, 64
-	// The first frame a v0.1 connecting side sends.
-	oldHello = 32
+	// The first frame sent by a v0.1 and by a v0.2 connecting side.
+	helloV01, helloV02 = 32, kemKey
 )
 
-// ErrOldPeer means the other side speaks the v0.1 protocol. There is no
+// ErrOldPeer means the other side speaks an earlier protocol. There is no
 // fallback: it has to be updated.
-var ErrOldPeer = errors.New("update needed: the other side runs encrypted-chat v0.1, which this version will not talk to")
+var ErrOldPeer = errors.New("update needed: the other side runs an older encrypted-chat, which this version will not talk to")
 
 var suite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
 
@@ -115,12 +118,12 @@ func kemInitiator(c net.Conn) (secret, key, text []byte, err error) {
 		return nil, nil, nil, err
 	}
 	key = dk.EncapsulationKey().Bytes()
-	if err = writeFrame(c, key); err == nil {
+	if err = writeFrame(c, append([]byte{protocol}, key...)); err == nil {
 		text, err = readFrame(c, kemText, kemText)
 	}
-	// A v0.1 listener sees a first frame of the wrong size and hangs up.
+	// An older listener sees a first frame of the wrong size and hangs up.
 	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		err = fmt.Errorf("the other side closed during setup; if they run encrypted-chat v0.1, update needed: %w", err)
+		err = fmt.Errorf("the other side closed during setup; if they run an older encrypted-chat, update needed: %w", err)
 	}
 	if err != nil {
 		return nil, nil, nil, err
@@ -131,13 +134,17 @@ func kemInitiator(c net.Conn) (secret, key, text []byte, err error) {
 
 // kemResponder reads the public key and replies with a new secret's ciphertext.
 func kemResponder(c net.Conn) (secret, key, text []byte, err error) {
-	key, err = readFrame(c, kemKey, kemKey)
-	if n := sizeError(0); errors.As(err, &n) && n == oldHello {
+	hello, err := readFrame(c, kemHello, kemHello)
+	if n := sizeError(0); errors.As(err, &n) && (n == helloV01 || n == helloV02) {
 		err = ErrOldPeer
+	}
+	if err == nil && hello[0] != protocol {
+		err = errors.New("update needed: the other side speaks a different protocol version")
 	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	key = hello[1:]
 	ek, err := mlkem.NewEncapsulationKey768(key)
 	if err != nil {
 		return nil, nil, nil, err
@@ -146,10 +153,24 @@ func kemResponder(c net.Conn) (secret, key, text []byte, err error) {
 	return secret, key, text, writeFrame(c, text)
 }
 
-// Handshake runs the ML-KEM exchange and then Noise XXpsk3 over c. The whole
-// of it must finish within limit. On success PeerKey is a key the other side has proved it holds; whether that
+// Handshake runs the ML-KEM exchange and then Noise XXpsk0 over c, all within
+// limit.
+//
+// On success PeerKey is a key the other side has proved it holds. Whether that
 // is the right person is for the caller to decide.
 func Handshake(c net.Conn, priv, pub []byte, initiator bool, limit time.Duration) (*Conn, error) {
+	return handshake(c, priv, pub, initiator, limit, nil)
+}
+
+// prologueFor binds both ML-KEM messages, so a change to either fails the
+// handshake.
+func prologueFor(key, text []byte) []byte {
+	return append(append([]byte(version), key...), text...)
+}
+
+// handshake is Handshake with the source of the Noise ephemeral key exposed to
+// tests. A nil random means crypto/rand, which is all the program ever uses.
+func handshake(c net.Conn, priv, pub []byte, initiator bool, limit time.Duration, random io.Reader) (*Conn, error) {
 	if err := c.SetDeadline(time.Now().Add(limit)); err != nil {
 		return nil, err
 	}
@@ -161,9 +182,7 @@ func Handshake(c net.Conn, priv, pub []byte, initiator bool, limit time.Duration
 	if err != nil {
 		return nil, fmt.Errorf("handshake: %w", err)
 	}
-	// Binding both ML-KEM messages means a change to either fails the handshake.
-	prologue := append(append([]byte(version), key...), text...)
-	s, err := noiseHandshake(c, priv, pub, initiator, prologue, secret)
+	s, err := noiseHandshake(c, priv, pub, initiator, prologueFor(key, text), secret, random)
 	if err != nil {
 		return nil, err
 	}
@@ -174,14 +193,20 @@ func Handshake(c net.Conn, priv, pub []byte, initiator bool, limit time.Duration
 	return s, nil
 }
 
-func noiseHandshake(c net.Conn, priv, pub []byte, initiator bool, prologue, psk []byte) (*Conn, error) {
+func noiseHandshake(c net.Conn, priv, pub []byte, initiator bool, prologue, psk []byte, random io.Reader) (*Conn, error) {
+	// With placement 0 the library treats an empty key as "no PSK" and would
+	// quietly run plain XX.
+	if len(psk) != mlkem.SharedKeySize {
+		return nil, errors.New("handshake: no ML-KEM secret")
+	}
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:           suite,
 		Pattern:               noise.HandshakeXX,
 		Initiator:             initiator,
+		Random:                random,
 		Prologue:              prologue,
 		PresharedKey:          psk,
-		PresharedKeyPlacement: 3,
+		PresharedKeyPlacement: 0, // before anything is encrypted: see the package comment
 		StaticKeypair:         noise.DHKey{Private: priv, Public: pub},
 	})
 	if err != nil {

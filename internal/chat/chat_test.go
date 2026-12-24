@@ -262,7 +262,7 @@ func TestListenerNamesAnOldVersion(t *testing.T) {
 	a.sees("failed the handshake")
 	old, _ := net.Dial("tcp", addr)
 	defer old.Close()
-	old.Write(append([]byte{0, 32}, make([]byte, 32)...))
+	old.Write(append([]byte{4, 160}, make([]byte, 1184)...)) // a v0.2 client
 	a.sees("update needed")
 	a.running()
 }
@@ -391,6 +391,9 @@ func relay(t *testing.T, to string) (addr string, cut, freeze func()) {
 			c.Close()
 		}
 	}
+	// Also keeps the sockets referenced after a freeze. Otherwise the garbage
+	// collector may close them, and "silent" turns into "reset".
+	t.Cleanup(cut)
 	return ln.Addr().String(), cut, func() { close(frozen) }
 }
 

@@ -19,7 +19,7 @@ import (
 	"github.com/zxndmxn/encrypted-chat/internal/wire"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 const usage = `usage:
   encrypted-chat id                              show your fingerprint

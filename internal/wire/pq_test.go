@@ -12,7 +12,7 @@ import (
 )
 
 // The five handshake frames in order. Even ones come from the connecting side.
-var frameSizes = []int{kemKey, kemText, hs1, hs2, hs3}
+var frameSizes = []int{kemHello, kemText, hs1, hs2, hs3}
 
 // through runs a handshake with a relay in the middle. change may alter frame i;
 // returning false cuts the connection instead of forwarding it.
@@ -62,6 +62,11 @@ func through(t *testing.T, change func(i int, body []byte) ([]byte, bool)) (errA
 	return errA, errB, seen
 }
 
+// hello is the first frame a connecting side would send with this ML-KEM key.
+func hello(dk *mlkem.DecapsulationKey768) []byte {
+	return append([]byte{protocol}, dk.EncapsulationKey().Bytes()...)
+}
+
 func untouched(_ int, b []byte) ([]byte, bool) { return b, true }
 
 func TestExactSizesAndFreshKEMKeys(t *testing.T) {
@@ -109,7 +114,7 @@ func TestSubstitutedKEM(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, text := other.EncapsulationKey().Encapsulate()
-	for i, fake := range [][]byte{other.EncapsulationKey().Bytes(), text} {
+	for i, fake := range [][]byte{hello(other), text} {
 		errA, errB, _ := through(t, func(n int, b []byte) ([]byte, bool) {
 			if n == i {
 				return fake, true
@@ -125,7 +130,7 @@ func TestSubstitutedKEM(t *testing.T) {
 func TestInvalidKEMKeyRefused(t *testing.T) {
 	errA, errB, _ := through(t, func(n int, b []byte) ([]byte, bool) {
 		if n == 0 {
-			return bytes.Repeat([]byte{0xff}, kemKey), true
+			return append([]byte{protocol}, bytes.Repeat([]byte{0xff}, kemKey)...), true
 		}
 		return b, true
 	})
@@ -171,14 +176,14 @@ func TestCutOffExchange(t *testing.T) {
 	// Cut in the middle of each ML-KEM message.
 	priv, pub := key(t)
 	a, b := tcpPair(t)
-	a.Write(append([]byte{kemKey >> 8, kemKey & 0xff}, make([]byte, 500)...))
+	a.Write(append([]byte{kemHello >> 8, kemHello & 0xff, protocol}, make([]byte, 500)...))
 	a.Close()
 	if _, err := Handshake(b, priv, pub, false, time.Second); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatal(err)
 	}
 	a, b = tcpPair(t)
 	go func() {
-		readFrame(b, kemKey, kemKey)
+		readFrame(b, kemHello, kemHello)
 		b.Write(append([]byte{kemText >> 8, kemText & 0xff}, make([]byte, 500)...))
 		b.Close()
 	}()
@@ -190,23 +195,38 @@ func TestCutOffExchange(t *testing.T) {
 func TestOldVersionPeer(t *testing.T) {
 	priv, pub := key(t)
 
-	// Old connecting side: 32 bytes first.
+	// Old connecting sides: v0.1 sends 32 bytes first, v0.2 sends 1184. Both
+	// must be refused at once, with nothing sent back.
+	for _, n := range []int{helloV01, helloV02} {
+		a, b := tcpPair(t)
+		a.Write(append([]byte{byte(n >> 8), byte(n)}, make([]byte, n)...))
+		start := time.Now()
+		_, err := Handshake(b, priv, pub, false, 2*time.Second)
+		if !errors.Is(err, ErrOldPeer) || !strings.Contains(err.Error(), "update needed") || time.Since(start) > time.Second {
+			t.Fatal(n, err)
+		}
+		b.Close()
+		a.SetReadDeadline(time.Now().Add(time.Second))
+		if got, _ := io.ReadAll(a); len(got) != 0 {
+			t.Fatal("answered an old client with", len(got), "bytes")
+		}
+	}
+
+	// A version byte that is not ours.
 	a, b := tcpPair(t)
-	a.Write(append([]byte{0, 32}, make([]byte, 32)...))
-	start := time.Now()
-	_, err := Handshake(b, priv, pub, false, 2*time.Second)
-	if !errors.Is(err, ErrOldPeer) || !strings.Contains(err.Error(), "update needed") || time.Since(start) > time.Second {
+	a.Write(append([]byte{kemHello >> 8, kemHello & 0xff, protocol + 1}, make([]byte, kemKey)...))
+	if _, err := Handshake(b, priv, pub, false, time.Second); err == nil || !strings.Contains(err.Error(), "update needed") {
 		t.Fatal(err)
 	}
 
-	// Old listener: reads the length, finds it is not 32, and hangs up.
+	// Old listener: reads the length, does not expect it, and hangs up.
 	a, b = tcpPair(t)
 	go func() {
 		io.ReadFull(b, make([]byte, 2))
 		b.Close()
 	}()
-	start = time.Now()
-	_, err = Handshake(a, priv, pub, true, 2*time.Second)
+	start := time.Now()
+	_, err := Handshake(a, priv, pub, true, 2*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "update needed") || time.Since(start) > time.Second {
 		t.Fatal(err)
 	}
@@ -225,10 +245,10 @@ func TestStalledPeer(t *testing.T) {
 	}{
 		"listener, silent": {false, func(net.Conn) {}},
 		"listener, stops after the key": {false, func(c net.Conn) {
-			writeFrame(c, ek.EncapsulationKey().Bytes())
+			writeFrame(c, hello(ek))
 		}},
 		"listener, trickled key": {false, func(c net.Conn) {
-			c.Write([]byte{kemKey >> 8, kemKey & 0xff})
+			c.Write([]byte{kemHello >> 8, kemHello & 0xff})
 			for range 40 {
 				time.Sleep(25 * time.Millisecond)
 				c.Write([]byte{0})
@@ -236,7 +256,7 @@ func TestStalledPeer(t *testing.T) {
 		}},
 		"connecting, silent": {true, func(net.Conn) {}},
 		"connecting, stops after the ciphertext": {true, func(c net.Conn) {
-			readFrame(c, kemKey, kemKey)
+			readFrame(c, kemHello, kemHello)
 			writeFrame(c, make([]byte, kemText))
 		}},
 	}
@@ -252,47 +272,49 @@ func TestStalledPeer(t *testing.T) {
 	}
 }
 
-// Both sides have the same prologue but different ML-KEM secrets: this shows the
-// secret really is part of the keys.
-func TestMismatchedSecretFails(t *testing.T) {
-	for _, differ := range []bool{false, true} {
-		ap, aP := key(t)
-		bp, bP := key(t)
-		a, b := tcpPair(t)
-		deadline := time.Now().Add(time.Second)
-		a.SetDeadline(deadline)
-		b.SetDeadline(deadline)
-		psk := bytes.Repeat([]byte{7}, 32)
-		other := bytes.Clone(psk)
-		if differ {
-			other[31] ^= 1
+// Same prologue, different ML-KEM secrets. The listener must refuse the very
+// first Noise message and send nothing, so its long-term key never leaves it
+// for anyone without the secret. This fails if the secret is mixed in later.
+func TestMismatchedSecretFailsAtFirstMessage(t *testing.T) {
+	ap, aP := key(t)
+	bp, bP := key(t)
+	a, b := tcpPair(t)
+	deadline := time.Now().Add(time.Second)
+	a.SetDeadline(deadline)
+	b.SetDeadline(deadline)
+	// Take message 1 off one connection and hand it to a listener on another,
+	// so that whatever the listener sends can be counted.
+	x, y := tcpPair(t)
+	x.SetDeadline(deadline)
+	y.SetDeadline(deadline)
+	go noiseHandshake(a, ap, aP, true, []byte("p"), bytes.Repeat([]byte{7}, 32), nil)
+	msg1, err := readFrame(b, hs1, hs1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFrame(x, msg1)
+	if _, err := noiseHandshake(y, bp, bP, false, []byte("p"), bytes.Repeat([]byte{8}, 32), nil); err == nil {
+		t.Fatal("listener accepted a different secret")
+	}
+	y.Close()
+	// A fresh deadline: an expired one would read nothing and pass regardless.
+	x.SetDeadline(time.Now().Add(time.Second))
+	got, err := io.ReadAll(x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("listener sent %d bytes to someone without the secret", len(got))
+	}
+}
+
+func TestEmptySecretRefused(t *testing.T) {
+	priv, pub := key(t)
+	a, _ := tcpPair(t)
+	for _, psk := range [][]byte{nil, {}, make([]byte, 31)} {
+		if _, err := noiseHandshake(a, priv, pub, true, nil, psk, nil); err == nil {
+			t.Fatal("ran without a secret")
 		}
-		done := make(chan error, 1)
-		go func() {
-			_, err := noiseHandshake(b, bp, bP, false, []byte("p"), other)
-			if err != nil {
-				b.Close()
-			}
-			done <- err
-		}()
-		s, errA := noiseHandshake(a, ap, aP, true, []byte("p"), psk)
-		errB := <-done
-		if !differ {
-			if errA != nil || errB != nil {
-				t.Fatal("control failed", errA, errB)
-			}
-			continue
-		}
-		if errB == nil {
-			t.Fatal("listener accepted a different secret")
-		}
-		// XXpsk3 mixes the secret into the last message, so the connecting side
-		// learns of it from the listener hanging up.
-		if errA != nil {
-			t.Fatal(errA)
-		}
-		s.writeTimeout = time.Second
-		wantError(t, s)
 	}
 }
 
