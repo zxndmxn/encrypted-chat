@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/zxndmxn/encrypted-chat/internal/chat"
 	"github.com/zxndmxn/encrypted-chat/internal/store"
 	"github.com/zxndmxn/encrypted-chat/internal/wire"
@@ -140,9 +142,27 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	return cfg.Listen(ctx, ln)
 }
 
+// A Linux terminal in line mode keeps 4095 bytes of a line and silently drops
+// the rest. A line that reaches that length may have been cut, so it cannot be
+// told from a whole one.
+const maxTyped = 4094
+
+func isTerminal(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+	return err == nil
+}
+
 // lines reads what the user types. A line too long to send is refused whole,
-// never split into several messages.
+// never split into several messages or sent cut short.
 func lines(r io.Reader, out io.Writer) <-chan string {
+	max := wire.MaxText
+	if isTerminal(r) {
+		max = maxTyped
+	}
 	ch := make(chan string)
 	go func() {
 		defer close(ch)
@@ -154,13 +174,14 @@ func lines(r io.Reader, out io.Writer) <-chan string {
 				long = true
 				continue
 			}
-			if long {
-				fmt.Fprintf(out, "*** not sent: longer than %d bytes\n", wire.MaxText)
+			n := len(b)
+			if n > 0 && b[n-1] == '\n' {
+				b = b[:n-1]
+			}
+			if long || len(b) > max {
+				fmt.Fprintf(out, "*** not sent: longer than %d bytes. Send it in parts.\n", max)
 				long = false
-			} else if n := len(b); n > 0 {
-				if b[n-1] == '\n' {
-					b = b[:n-1]
-				}
+			} else if n > 0 {
 				ch <- string(b)
 			}
 			if err != nil {

@@ -458,7 +458,8 @@ func TestConfirmTimeout(t *testing.T) {
 }
 
 func TestSanitizeKeepsText(t *testing.T) {
-	s := "héllo 世界 🔐 ok"
+	// The last three need a zero-width joiner or non-joiner.
+	s := "héllo 世界 🔐 ok \U0001F468\u200d\U0001F469\u200d\U0001F467 \U0001F3F3\ufe0f\u200d\U0001F308 \u0645\u06cc\u200c\u0631\u0648\u0645"
 	if Sanitize([]byte(s)) != s {
 		t.Fatal(Sanitize([]byte(s)))
 	}

@@ -76,7 +76,11 @@ Only then run `encrypted-chat forget NAME` and verify again.
   turn this off and no fallback.
 - A fingerprint is the first 128 bits of a SHA-256 hash of a long-term public key.
 - Saved keys belong to the name you chose, not to an IP address.
-- Messages are padded to steps of 256 bytes and limited to 4096 bytes.
+- Messages are padded to steps of 256 bytes and limited to 4096 bytes. A line
+  typed or pasted at a terminal is limited to 4094, because the terminal itself
+  cuts longer lines. Too long is refused, never sent cut short.
+- Control characters and text-direction overrides in received text are shown as
+  `�`, so a message cannot drive your terminal.
 - Keepalives every 15 seconds; a session silent for 45 seconds is dropped.
 - A listener keeps listening when a stranger fails, is refused or sits idle.
 - On disk, in your config folder (or `$ENCRYPTED_CHAT_DIR`): your private key
