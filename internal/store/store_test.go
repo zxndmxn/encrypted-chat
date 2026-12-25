@@ -151,3 +151,30 @@ func TestValidName(t *testing.T) {
 		}
 	}
 }
+
+// The saved keys decide who is trusted, so that file is held to the same rules
+// as the private key.
+func TestUnsafePeersFileRefused(t *testing.T) {
+	line := "alex " + strings.Repeat("22", 32) + "\n"
+	for name, make := range map[string]func(path, other string) error{
+		"symlink": func(p, o string) error {
+			os.WriteFile(o, []byte(line), 0o600)
+			return os.Symlink(o, p)
+		},
+		"writable by others": func(p, o string) error {
+			os.WriteFile(p, []byte(line), 0o600)
+			return os.Chmod(p, 0o622)
+		},
+	} {
+		s, dir := open(t)
+		if err := make(filepath.Join(dir, peersFile), filepath.Join(dir, "other")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.Lookup("alex", bytes.Repeat([]byte{1}, 32)); err == nil {
+			t.Error(name, "was read")
+		}
+		if err := s.Trust("sam", bytes.Repeat([]byte{1}, 32)); err == nil {
+			t.Error(name, "was rewritten")
+		}
+	}
+}

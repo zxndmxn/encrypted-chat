@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zxndmxn/encrypted-chat/internal/store"
@@ -48,6 +49,7 @@ const (
 	maxPending      = 32 // handshakes in progress
 	maxPendingPerIP = 4
 	maxWaiting      = 8 // finished handshakes waiting their turn
+	maxWaitingPerIP = 2
 )
 
 // Config is one run of listen or connect.
@@ -75,15 +77,21 @@ type session struct {
 	events chan event
 	done   chan struct{}
 	once   sync.Once
+	ip     string
+	dead   atomic.Bool // the other side has gone
 }
 
 func (c *Config) start(conn *wire.Conn, from string) *session {
-	s := &session{conn: conn, from: from, events: make(chan event, 16), done: make(chan struct{})}
+	ip, _, _ := net.SplitHostPort(from)
+	s := &session{conn: conn, from: from, ip: ip, events: make(chan event, 16), done: make(chan struct{})}
 	go func() {
 		for {
 			typ, text, err := conn.Read(c.T.Idle)
 			if err == nil && typ == wire.Ping {
 				continue
+			}
+			if err != nil || typ == wire.Bye {
+				s.dead.Store(true)
 			}
 			select {
 			case s.events <- event{typ, text, err}:
@@ -176,9 +184,27 @@ func (c *Config) Connect(ctx context.Context, addr string) error {
 	return c.run(ctx, arrivals, false, func() {})
 }
 
-// Listen waits on ln until the right person connects. Connections that fail or
-// are refused do not stop it. ln is closed before Listen returns.
+// Listen waits on ln for c.Peer and chats. If the chat is cut, rather than ended
+// by either person, it waits on the same address again: by then the peer's key
+// is saved, so only that key gets back in without being asked about. ln is
+// closed before Listen returns.
 func (c *Config) Listen(ctx context.Context, ln net.Listener) error {
+	addr := ln.Addr().String()
+	for {
+		err := c.listenOnce(ctx, ln)
+		if !errors.Is(err, ErrLost) {
+			return err
+		}
+		if ln, err = net.Listen("tcp", addr); err != nil {
+			return fmt.Errorf("%w, and could not listen again: %v", ErrLost, err)
+		}
+		c.say("waiting for %s to connect again; /quit or Ctrl-D to stop", c.Peer)
+	}
+}
+
+// listenOnce serves one chat. Connections that fail or are refused do not stop
+// it.
+func (c *Config) listenOnce(ctx context.Context, ln net.Listener) error {
 	arrivals := make(chan *session)
 	g := &gate{open: map[net.Conn]pending{}}
 	stopped := make(chan struct{})
@@ -387,7 +413,7 @@ func (c *Config) run(ctx context.Context, arrivals <-chan *session, listening bo
 		for len(waiting) > 0 && cur == nil {
 			s := waiting[0]
 			waiting = waiting[1:]
-			if refused[string(s.conn.PeerKey)] {
+			if refused[string(s.conn.PeerKey)] || s.dead.Load() {
 				s.close()
 				continue
 			}
@@ -438,12 +464,13 @@ func (c *Config) run(ctx context.Context, arrivals <-chan *session, listening bo
 					s.close()
 					continue
 				}
-				if len(waiting) == maxWaiting {
-					waiting[0].close()
-					waiting = waiting[1:]
+				quiet := len(waiting) > 0
+				waiting = enqueue(waiting, s)
+				// Said once per queue, so that it cannot be used to scroll the
+				// fingerprints off the screen.
+				if !quiet {
+					c.say("another connection from %s is waiting", s.from)
 				}
-				waiting = append(waiting, s)
-				c.say("another connection from %s is waiting", s.from)
 			}
 
 		case <-timer.C:
@@ -558,6 +585,40 @@ func (c *Config) run(ctx context.Context, arrivals <-chan *session, listening bo
 			}
 		}
 	}
+}
+
+// enqueue adds s to the line. It drops those who have left, and makes room at
+// the expense of the newcomer's own address first, so that one machine cannot
+// push everyone else out.
+func enqueue(waiting []*session, s *session) []*session {
+	var keep []*session
+	same := 0
+	for _, w := range waiting {
+		if w.dead.Load() {
+			w.close()
+			continue
+		}
+		if w.ip == s.ip {
+			same++
+		}
+		keep = append(keep, w)
+	}
+	evict := -1
+	if same >= maxWaitingPerIP {
+		for i, w := range keep {
+			if w.ip == s.ip {
+				evict = i
+				break
+			}
+		}
+	} else if len(keep) >= maxWaiting {
+		evict = 0
+	}
+	if evict >= 0 {
+		keep[evict].close()
+		keep = append(keep[:evict], keep[evict+1:]...)
+	}
+	return append(keep, s)
 }
 
 // describe turns a network error into a short line without addresses.

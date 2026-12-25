@@ -413,11 +413,60 @@ func TestCutAndSilent(t *testing.T) {
 			for _, p := range []*person{a, b} {
 				p.sees("CONNECTION LOST")
 				p.sees("may not have arrived")
-				p.ends(ErrLost)
 			}
 			a.sees(want)
+			b.ends(ErrLost)
+			// The listener stays and waits for the same person.
+			a.sees("waiting for bob to connect again")
+			a.running()
 		})
 	}
+}
+
+// After a cut chat the listener takes the same key back without asking, and
+// still turns away any other.
+func TestListenerWaitsForTheSamePersonAgain(t *testing.T) {
+	ctx := context.Background()
+	a, b := newPerson(t, "bob"), newPerson(t, "alice")
+	target := a.listen(ctx)
+	addr, cut, _ := relay(t, target)
+	b.connect(ctx, addr)
+	verify(a, b)
+	cut()
+	b.ends(ErrLost)
+	a.sees("waiting for bob to connect again")
+	a.types("typed while nobody is there")
+	a.sees("that was not sent")
+
+	stranger := newPerson(t, "alice")
+	stranger.connect(ctx, target)
+	a.sees(`THE KEY FOR "bob" HAS CHANGED`)
+	a.running()
+
+	b2 := b.again()
+	b2.connect(ctx, target)
+	b2.sees("connected to alice")
+	a.types("welcome back")
+	b2.sees("alice> welcome back")
+	if strings.Count(a.out.String(), `Type "yes`) != 1 || strings.Contains(b2.out.String(), "typed while nobody") {
+		t.Fatal("asked again, or sent a line typed while alone")
+	}
+	// A goodbye is not a cut: the listener leaves.
+	b2.types("/quit")
+	b2.ends(nil)
+	a.ends(nil)
+}
+
+func TestListenerCanQuitWhileWaitingAgain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	a, b := newPerson(t, "bob"), newPerson(t, "alice")
+	addr, cut, _ := relay(t, a.listen(ctx))
+	b.connect(context.Background(), addr)
+	verify(a, b)
+	cut()
+	a.sees("connect again")
+	cancel()
+	a.ends(nil)
 }
 
 // Someone in the middle running their own session with each side shows each

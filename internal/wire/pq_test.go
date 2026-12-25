@@ -155,6 +155,23 @@ func TestWrongSizes(t *testing.T) {
 	}
 }
 
+// Everything a connecting side sent in a real session, played back to a new
+// listener, gets nowhere.
+func TestReplayedHandshake(t *testing.T) {
+	errA, errB, seen := through(t, untouched)
+	if errA != nil || errB != nil {
+		t.Fatal(errA, errB)
+	}
+	priv, pub := key(t)
+	a, b := tcpPair(t)
+	for _, i := range []int{0, 2, 4} {
+		writeFrame(a, seen[i])
+	}
+	if _, err := Handshake(b, priv, pub, false, time.Second); err == nil {
+		t.Fatal("accepted a replayed handshake")
+	}
+}
+
 // Only the announced length is sent: a wrong one must be refused at once.
 func TestWrongSizeRefusedWithoutReadingIt(t *testing.T) {
 	priv, pub := key(t)
